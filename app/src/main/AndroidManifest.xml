@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <queries>
+        <package android:name="com.google.android.apps.docs" />
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>

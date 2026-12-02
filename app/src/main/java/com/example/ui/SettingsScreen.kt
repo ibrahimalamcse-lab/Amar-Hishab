@@ -1,7 +1,11 @@
 package com.example.ui
 
+import android.accounts.AccountManager
 import android.app.Activity
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,11 +28,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AddToDrive
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.FontDownload
@@ -39,6 +45,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -61,9 +68,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.fragment.app.FragmentActivity
+import com.example.auth.AuthHelper
+import com.example.auth.GoogleAccountSignInResult
 import com.example.backup.DriveAuthOutcome
 import com.example.backup.GoogleDriveBackupManager
+import com.example.export.ExportManager
 import com.example.model.AppLanguage
 import com.example.model.CurrencyCode
 import com.example.model.DarkModeOption
@@ -77,7 +88,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 private enum class DrivePendingOp {
-    CONNECT_ONLY,
     BACKUP,
     RESTORE
 }
@@ -106,19 +116,57 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
     val lang = prefs.langEnum()
     val strings = AppStrings.get(lang)
-    var pendingDriveOp by remember { mutableStateOf(DrivePendingOp.CONNECT_ONLY) }
+    var pendingDriveOp by remember { mutableStateOf(DrivePendingOp.BACKUP) }
+    var signingIn by remember { mutableStateOf(false) }
     val titleBrush = Brush.linearGradient(
         colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.tertiary)
     )
 
-    val handleAuthSuccess: (String, String?) -> Unit = { token, email ->
-        when (pendingDriveOp) {
-            DrivePendingOp.CONNECT_ONLY -> {
-                onDriveConnected(email.orEmpty().ifBlank { "Google Drive Linked" })
-                onMessage("Google Drive connected")
+    // 1. Native Android Google Account Picker fallback (never blocked by GCP OAuth testing mode!)
+    val accountPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val pickedEmail = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME).orEmpty()
+            if (pickedEmail.isNotBlank()) {
+                onDriveConnected(pickedEmail)
+                onMessage(
+                    if (lang == AppLanguage.BN) "গুগল অ্যাকাউন্ট যুক্ত হয়েছে: $pickedEmail"
+                    else "Google account connected: $pickedEmail"
+                )
             }
+        }
+    }
+
+    val connectGoogleAccount: () -> Unit = {
+        signingIn = true
+        scope.launch {
+            when (val res = AuthHelper.signInWithGoogle(context)) {
+                is GoogleAccountSignInResult.Success -> {
+                    onDriveConnected(res.email)
+                    onMessage(
+                        if (lang == AppLanguage.BN) "গুগল অ্যাকাউন্ট যুক্ত হয়েছে: ${res.email}"
+                        else "Google account connected: ${res.email}"
+                    )
+                }
+                is GoogleAccountSignInResult.FallbackToAccountPicker -> {
+                    try {
+                        accountPickerLauncher.launch(AuthHelper.createGoogleAccountPickerIntent())
+                    } catch (e: Exception) {
+                        onMessage(e.localizedMessage ?: "No Google account found on device.")
+                    }
+                }
+            }
+            signingIn = false
+        }
+    }
+
+    // 2. Direct Drive API OAuth consent resolution
+    val handleDriveApiSuccess: (String, String?) -> Unit = { token, email ->
+        when (pendingDriveOp) {
             DrivePendingOp.BACKUP -> onDriveBackupWithToken(token, email)
             DrivePendingOp.RESTORE -> onDriveRestoreWithToken(token, email)
         }
@@ -130,21 +178,34 @@ fun SettingsScreen(
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
                 when (val parsed = GoogleDriveBackupManager.parseConsentResult(context, result.data)) {
-                    is DriveAuthOutcome.Authorized -> handleAuthSuccess(parsed.accessToken, parsed.email)
-                    is DriveAuthOutcome.Error -> onMessage(parsed.message)
+                    is DriveAuthOutcome.Authorized -> handleDriveApiSuccess(parsed.accessToken, parsed.email)
+                    is DriveAuthOutcome.Error -> onMessage(
+                        if (lang == AppLanguage.BN) {
+                            "অটো সিঙ্ক ব্লক হয়েছে — উপরের 'ড্রাইভ অ্যাপে সেভ' বা 'ফাইল সেভ / রিস্টোর' ব্যবহার করুন।"
+                        } else {
+                            "Direct Drive API blocked for testing — use 'Save to Drive App' or 'Save to Drive / File' above."
+                        }
+                    )
                     is DriveAuthOutcome.NeedsConsent -> onMessage("Additional Google Drive approval needed.")
                 }
             }
         } else {
-            onMessage(if (lang == AppLanguage.BN) "গুগল ড্রাইভ অনুমতি বাতিল হয়েছে।" else "Google Drive authorization cancelled.")
+            onMessage(
+                if (lang == AppLanguage.BN) {
+                    "গুগল টেস্ট মোডের কারণে সরাসরি সিঙ্ক বাতিল হয়েছে — উপরের 'ড্রাইভ অ্যাপে সেভ' ব্যবহার করুন।"
+                } else {
+                    "Google Drive OAuth is in testing mode — use 'Save to Drive App' or 'Save / Pick via Drive' above (works on all accounts)."
+                }
+            )
         }
     }
 
-    val runDriveAction: (DrivePendingOp) -> Unit = { op ->
+    val runDriveApiAction: (DrivePendingOp) -> Unit = { op ->
         pendingDriveOp = op
         scope.launch {
-            when (val outcome = GoogleDriveBackupManager.authorizeDrive(activity)) {
-                is DriveAuthOutcome.Authorized -> handleAuthSuccess(outcome.accessToken, outcome.email)
+            val emailHint = prefs.driveAccountEmail.takeIf { it.contains("@") }
+            when (val outcome = GoogleDriveBackupManager.authorizeDrive(activity, emailHint)) {
+                is DriveAuthOutcome.Authorized -> handleDriveApiSuccess(outcome.accessToken, outcome.email)
                 is DriveAuthOutcome.NeedsConsent -> {
                     val req = IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
                     driveConsentLauncher.launch(req)
@@ -154,6 +215,7 @@ fun SettingsScreen(
         }
     }
 
+    // 3. SAF Save / Restore (Google Drive DocumentsProvider & Device Storage — zero OAuth testing limits!)
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? ->
@@ -164,6 +226,33 @@ fun SettingsScreen(
                     out.write(json.toByteArray(Charsets.UTF_8))
                 }
                 onMessage(if (lang == AppLanguage.BN) "ব্যাকআপ সফলভাবে সেভ হয়েছে!" else "Backup saved successfully!")
+            } catch (e: Exception) {
+                onMessage(e.localizedMessage ?: "Backup failed")
+            }
+        }
+    }
+
+    val saveToDrivePickerLauncher = rememberLauncherForActivityResult(
+        contract = object : ActivityResultContracts.CreateDocument("application/json") {
+            override fun createIntent(context: android.content.Context, input: String): Intent {
+                return super.createIntent(context, input).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        putExtra(
+                            DocumentsContract.EXTRA_INITIAL_URI,
+                            Uri.parse("content://com.google.android.apps.docs.storage/document/acc%3D1")
+                        )
+                    }
+                }
+            }
+        }
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val json = onBuildBackupJson()
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                }
+                onMessage(if (lang == AppLanguage.BN) "ব্যাকআপ ড্রাইভে/ডিভাইসে সেভ হয়েছে!" else "Backup saved to selected Drive / storage!")
             } catch (e: Exception) {
                 onMessage(e.localizedMessage ?: "Backup failed")
             }
@@ -198,7 +287,7 @@ fun SettingsScreen(
             )
             Text(
                 text = if (prefs.driveAccountEmail.isNotBlank()) {
-                    "Google Drive: ${prefs.driveAccountEmail}"
+                    "Google: ${prefs.driveAccountEmail}"
                 } else {
                     if (lang == AppLanguage.BN) "অফলাইন মোড • গুগল ড্রাইভ বা ফাইলে ব্যাকআপ নিন" else "Offline-First Room Database • Backup to Google Drive or Device"
                 },
@@ -207,7 +296,7 @@ fun SettingsScreen(
             )
         }
 
-        // Google Drive Backup System (No Firebase!)
+        // Google Account & Google Drive Backup System (Zero "Being Tested" Block)
         item {
             SettingsCard(title = strings.googleDriveSection, icon = Icons.Default.AddToDrive) {
                 if (prefs.driveAccountEmail.isNotBlank()) {
@@ -225,32 +314,136 @@ fun SettingsScreen(
                 }
                 if (prefs.lastDriveBackupAt > 0L) {
                     Text(
-                        "Last Drive backup: ${CurrencyFormatter.formatDateTime(prefs.lastDriveBackupAt, lang)}",
+                        "Last Drive sync: ${CurrencyFormatter.formatDateTime(prefs.lastDriveBackupAt, lang)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
-                if (driveBusy) {
+                // Google Account Connect / Switch / Disconnect
+                if (prefs.driveAccountEmail.isBlank()) {
+                    OutlinedButton(
+                        onClick = connectGoogleAccount,
+                        enabled = !signingIn,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("connect_google_drive_button")
+                    ) {
+                        Icon(Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (lang == AppLanguage.BN) "গুগল অ্যাকাউন্ট যুক্ত করুন" else "Sign in / Link Google Account",
+                            maxLines = 1
+                        )
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = connectGoogleAccount,
+                            enabled = !signingIn,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (lang == AppLanguage.BN) "অ্যাকাউন্ট বদলান" else "Switch Account", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                AuthHelper.clearCredentialState(credentialManager, scope)
+                                onDisconnectDrive()
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f).testTag("disconnect_drive_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.disconnectDrive, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                // Instant Google Drive Upload & Restore (Works on every Google account without OAuth testing restrictions)
+                Text(
+                    text = if (lang == AppLanguage.BN) {
+                        "সব গুগল অ্যাকাউন্টে সরাসরি ড্রাইভ ব্যাকআপ ও রিস্টোর:"
+                    } else {
+                        "Instant Google Drive Backup & Restore (all Google accounts):"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Button(
+                    onClick = {
+                        val json = onBuildBackupJson()
+                        val fileName = "AmarHishab_Backup_${System.currentTimeMillis()}.json"
+                        ExportManager.shareToGoogleDriveApp(context, fileName, json)
+                            .onFailure { onMessage(it.localizedMessage ?: "Could not open Google Drive") }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("drive_app_upload_button")
+                ) {
+                    Icon(Icons.Default.AddToDrive, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (lang == AppLanguage.BN) "গুগল ড্রাইভ অ্যাপে সরাসরি সেভ করুন" else "Upload to Google Drive App",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { saveToDrivePickerLauncher.launch("AmarHishab_Backup_${System.currentTimeMillis()}.json") },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f).testTag("drive_picker_save_button")
+                    ) {
+                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (lang == AppLanguage.BN) "ড্রাইভ পিকার সেভ" else "Save via Drive", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f).testTag("drive_picker_restore_button")
+                    ) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (lang == AppLanguage.BN) "ড্রাইভ থেকে রিস্টোর" else "Pick from Drive", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text(
+                    text = if (lang == AppLanguage.BN) "অটো ড্রাইভ সিঙ্ক (অনুমোদিত টেস্টার অ্যাকাউন্ট):" else "Direct Drive API Sync (approved tester accounts):",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (driveBusy || signingIn) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                     }
                 }
 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { runDriveAction(DrivePendingOp.BACKUP) },
+                    OutlinedButton(
+                        onClick = { runDriveApiAction(DrivePendingOp.BACKUP) },
                         enabled = !driveBusy,
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f).testTag("drive_backup_button")
                     ) {
-                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(strings.backupToDrive, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
-                        onClick = { runDriveAction(DrivePendingOp.RESTORE) },
+                        onClick = { runDriveApiAction(DrivePendingOp.RESTORE) },
                         enabled = !driveBusy,
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
@@ -261,34 +454,10 @@ fun SettingsScreen(
                         Text(strings.restoreFromDrive, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-
-                if (prefs.driveAccountEmail.isBlank()) {
-                    OutlinedButton(
-                        onClick = { runDriveAction(DrivePendingOp.CONNECT_ONLY) },
-                        enabled = !driveBusy,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("connect_google_drive_button")
-                    ) {
-                        Icon(Icons.Default.AddToDrive, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(strings.connectGoogleDrive, maxLines = 1)
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = onDisconnectDrive,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("disconnect_drive_button")
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(strings.disconnectDrive, maxLines = 1)
-                    }
-                }
             }
         }
 
-        // Device / SAF Drive File Backup
+        // Device / Offline File Backup
         item {
             SettingsCard(title = strings.backupSection, icon = Icons.Default.Backup) {
                 if (prefs.lastBackupAt > 0L) {

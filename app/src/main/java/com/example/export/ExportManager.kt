@@ -277,6 +277,49 @@ object ExportManager {
         context.startActivity(Intent.createChooser(intent, chooserTitle))
     }
 
+    /**
+     * Sends the JSON backup file directly to the official Google Drive Android app ("Save to Drive"),
+     * bypassing GCP OAuth "app is being tested" verification blocks. Falls back to the system share sheet
+     * if Google Drive is not installed.
+     */
+    fun shareToGoogleDriveApp(
+        context: Context,
+        fileName: String,
+        jsonContent: String
+    ): Result<Boolean> {
+        return try {
+            val dir = File(context.cacheDir, "exports")
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, fileName)
+            FileOutputStream(file).use { it.write(jsonContent.toByteArray(Charsets.UTF_8)) }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+
+            val driveIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/json"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, fileName)
+                setPackage("com.google.android.apps.docs")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val canLaunchDrive = driveIntent.resolveActivity(context.packageManager) != null
+            if (canLaunchDrive) {
+                context.startActivity(driveIntent)
+                Result.success(true)
+            } else {
+                val chooser = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, fileName)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(chooser, "Save Backup to Google Drive"))
+                Result.success(false)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     fun buildBudgetXlsx(budget: BudgetPlan, currency: CurrencyCode): ByteArray {
         val rows = mutableListOf<List<String>>()
         rows.add(listOf("Budget Title", "Type", "Channel", "Status", "Total (${currency.code})"))

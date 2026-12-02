@@ -34,7 +34,6 @@ private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitTask(): T =
 
 object GoogleDriveBackupManager {
     private const val BACKUP_FILE_NAME = "AmarHishab_Backup.json"
-    private const val SCOPE_DRIVE_APPDATA = "https://www.googleapis.com/auth/drive.appdata"
     private const val SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
     private const val SCOPE_EMAIL = "https://www.googleapis.com/auth/userinfo.email"
 
@@ -46,21 +45,26 @@ object GoogleDriveBackupManager {
             .build()
     }
 
-    private fun buildRequest(): AuthorizationRequest =
+    private fun buildRequest(accountEmail: String?): AuthorizationRequest =
         AuthorizationRequest.builder()
             .setRequestedScopes(
                 listOf(
                     Scope(SCOPE_DRIVE_FILE),
-                    Scope(SCOPE_DRIVE_APPDATA),
                     Scope(SCOPE_EMAIL)
                 )
             )
+            .apply {
+                val clean = accountEmail?.trim().orEmpty()
+                if (clean.contains("@")) {
+                    setAccount(android.accounts.Account(clean, "com.google"))
+                }
+            }
             .build()
 
-    suspend fun authorizeDrive(activity: Activity): DriveAuthOutcome {
+    suspend fun authorizeDrive(activity: Activity, accountEmail: String? = null): DriveAuthOutcome {
         return try {
             val result = Identity.getAuthorizationClient(activity)
-                .authorize(buildRequest())
+                .authorize(buildRequest(accountEmail))
                 .awaitTask()
             val pending = result.pendingIntent
             if (result.hasResolution() && pending != null) {
@@ -68,15 +72,15 @@ object GoogleDriveBackupManager {
             } else {
                 val token = result.accessToken
                 if (token.isNullOrBlank()) {
-                    DriveAuthOutcome.Error("Google Drive access token unavailable on this device.")
+                    DriveAuthOutcome.Error("Direct Drive API unavailable. Use 'Save to Drive App' or 'Save / Pick via Drive'.")
                 } else {
-                    val email = fetchEmail(token)
+                    val email = fetchEmail(token) ?: accountEmail
                     DriveAuthOutcome.Authorized(token, email)
                 }
             }
         } catch (e: Exception) {
             DriveAuthOutcome.Error(
-                e.localizedMessage ?: "Google Drive authorization unavailable. Use Drive/Device file backup below."
+                e.localizedMessage ?: "Direct Drive API unavailable. Use 'Save to Drive App' or 'Save / Pick via Drive'."
             )
         }
     }
@@ -192,7 +196,7 @@ object GoogleDriveBackupManager {
     private fun findExistingBackupFileId(accessToken: String): String? {
         val query = "name = '$BACKUP_FILE_NAME' and trashed = false"
         val encodedQ = java.net.URLEncoder.encode(query, "UTF-8")
-        val url = "https://www.googleapis.com/drive/v3/files?q=$encodedQ&spaces=drive,appDataFolder&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=1"
+        val url = "https://www.googleapis.com/drive/v3/files?q=$encodedQ&spaces=drive&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=1"
         val req = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $accessToken")
